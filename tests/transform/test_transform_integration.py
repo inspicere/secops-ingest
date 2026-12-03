@@ -51,6 +51,7 @@ from secops_ingest.transform import runner  # noqa: E402
 from secops_ingest.transform.targets import (  # noqa: E402
     INCIDENT_LIFECYCLE,
     KSAT_ENROLLMENTS,
+    SNYK_ISSUES,
     XDR_ENDPOINTS,
     XDR_INCIDENTS,
     XSOAR_INCIDENTS,
@@ -58,6 +59,7 @@ from secops_ingest.transform.targets import (  # noqa: E402
 
 TARGETS = [
     XSOAR_INCIDENTS, XDR_INCIDENTS, INCIDENT_LIFECYCLE, KSAT_ENROLLMENTS, XDR_ENDPOINTS,
+    SNYK_ISSUES,
 ]
 
 # The full measured severity domain from a live XSOAR instance over 5,766
@@ -136,6 +138,7 @@ def warehouse(scratch_dsn: str, monkeypatch: pytest.MonkeyPatch) -> Iterator[Any
                 "DROP SCHEMA IF EXISTS raw_xsoar CASCADE;"
                 "DROP SCHEMA IF EXISTS raw_xdr CASCADE;"
                 "DROP SCHEMA IF EXISTS raw_ksat CASCADE;"
+                "DROP SCHEMA IF EXISTS raw_snyk CASCADE;"
             )
             for t in TARGETS:
                 cur.execute(f"DROP TABLE IF EXISTS {t.fact_table} CASCADE")
@@ -790,3 +793,110 @@ def test_an_abandoned_running_snapshot_does_not_hold_the_target_forever(
 
     assert _snapshots(warehouse) == {day + timedelta(days=1): 2}
     assert f"run {dead} RUNNING, abandoned: 2 row(s)" in (result.note or "")
+
+
+# -- Snyk -------------------------------------------------------------------
+#
+# Shapes from Snyk's REST spec (version 2026-09-09) and a live org measured on
+# 2026-12-02. An issue MUTATES: it is fixed, reopened and ignored long after it
+# is created, so every derived column must follow it.
+
+
+def _land_snyk(
+    conn: Any,
+    issue_id: str,
+    *,
+    created: datetime,
+    status: str = "open",
+    ignored: bool = False,
+    coordinates: list[dict[str, Any]] | None = None,
+    resolution: dict[str, Any] | None = None,
+    project: dict[str, Any] | None = None,
+) -> None:
+    payload: dict[str, Any] = {
+        "id": issue_id,
+        "type": "issue",
+        "attributes": {
+            "created_at": _z(created),
+            "updated_at": _z(created + timedelta(days=1)),
+            "status": status,
+            "ignored": ignored,
+            "type": "package_vulnerability",
+            "effective_severity_level": "high",
+            "title": "Prototype Pollution",
+            "problems": [{"id": "SNYK-JS-LODASH-1", "type": "vulnerability"},
+                         {"id": "CVE-2026-0001", "type": "vulnerability"}],
+            "risk": {"score": {"model": "v1", "value": 612}},
+            "exploit_details": {"maturity_levels": [
+                {"format": "CVSSv4", "level": "Proof of Concept"}]},
+            "coordinates": coordinates if coordinates is not None else [
+                {"is_upgradeable": False, "is_patchable": False, "is_fixable_snyk": False,
+                 "reachability": "no-info"},
+                {"is_upgradeable": True, "is_patchable": False, "is_fixable_snyk": False,
+                 "reachability": "function"},
+            ],
+            "resolution": resolution,
+        },
+        "relationships": {"scan_item": {"data": {"id": "p-1", "type": "project"}}},
+        "_project": project if project is not None else {
+            "name": "org/web:package.json", "origin": "azure-repos",
+            "target_reference": "main", "target_file": "package.json"},
+    }
+    with conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO raw_snyk.issues"
+            " (source_id, payload, _event_time, _ingested_at, _source_run_id)"
+            " VALUES (%s, %s, %s, %s, 1)"
+            " ON CONFLICT (source_id, _event_time) DO UPDATE SET"
+            "   payload = EXCLUDED.payload, _ingested_at = EXCLUDED._ingested_at",
+            (issue_id, json.dumps(payload), created, datetime.now(UTC)),
+        )
+
+
+SNYK_COLUMNS = ("status, ignored, resolved_at, resolution_type, fixable, reachability,"
+                " problem_ids, risk_score, exploit_maturity, project_name, target_reference,"
+                " issue_type, severity")
+
+
+def test_a_snyk_issue_that_is_resolved_is_refreshed_in_place(warehouse: Any) -> None:
+    conn = warehouse
+    created = datetime.now(UTC) - timedelta(days=20)
+    _land_snyk(conn, "i-1", created=created)
+    runner.execute(SNYK_ISSUES)
+    fixed = created + timedelta(days=6)
+    _land_snyk(conn, "i-1", created=created, status="resolved", ignored=False,
+               resolution={"type": "fixed", "resolved_at": _z(fixed)})
+    runner.execute(SNYK_ISSUES)
+
+    rows = _rows(conn, f"SELECT {SNYK_COLUMNS} FROM mart_fact_snyk_issues")
+    assert len(rows) == 1, rows
+    status, ignored, resolved_at, resolution_type = rows[0][:4]
+    assert (status, ignored, resolution_type) == ("resolved", False, "fixed")
+    assert resolved_at is not None and resolved_at.date() == fixed.date()
+
+
+def test_snyk_derived_columns(warehouse: Any) -> None:
+    conn = warehouse
+    _land_snyk(conn, "i-2", created=datetime.now(UTC) - timedelta(days=3))
+    runner.execute(SNYK_ISSUES)
+    row = _rows(conn, f"SELECT {SNYK_COLUMNS} FROM mart_fact_snyk_issues")[0]
+    (_, _, _, _, fixable, reachability, problem_ids, risk, maturity,
+     project, ref, issue_type, severity) = row
+    assert fixable is True, "one upgradeable location makes the issue fixable"
+    assert reachability == "function", "the strongest reachability across locations"
+    assert problem_ids == "CVE-2026-0001,SNYK-JS-LODASH-1"
+    assert (risk, maturity) == (612, "Proof of Concept")
+    assert (project, ref) == ("org/web:package.json", "main")
+    assert (issue_type, severity) == ("package_vulnerability", "high")
+
+
+def test_a_snyk_issue_without_locations_or_project(warehouse: Any) -> None:
+    """Code issues may carry no fix flags; a project may have been deleted."""
+    conn = warehouse
+    _land_snyk(conn, "i-3", created=datetime.now(UTC) - timedelta(days=2),
+               coordinates=[], project={}, ignored=True)
+    runner.execute(SNYK_ISSUES)
+    row = _rows(conn, f"SELECT {SNYK_COLUMNS} FROM mart_fact_snyk_issues")[0]
+    assert row[1] is True, "ignored"
+    assert row[4] is False and row[5] is None
+    assert row[9] is None
