@@ -965,6 +965,121 @@ KSAT_ENROLLMENTS = Target(
     """,
 )
 
+#: Snyk issues: one row per issue, every mutable column refreshed on conflict,
+#: as for DefectDojo -- most rows arrive because their state changed.
+#:
+#: created_at is the partition key: it never changes. The project's name and
+#: repository come from `_project`, which the connector attaches at landing,
+#: so a renamed project reaches an issue's row the next time that issue is
+#: read (within a day: the connector reads every issue once a day).
+#:
+#: Derived here rather than in a dashboard, because each is a judgement:
+#:   fixable          any location Snyk can fix, upgrade or patch
+#:   reachability     the strongest across locations: function > package >
+#:                    no-info > not-applicable
+#:   exploit_maturity the first maturity level Snyk lists
+#: No SLA column: Snyk issues carry no SLA date, and the days per severity are
+#: policy, kept in the deployment's dashboard definitions.
+SNYK_ISSUES = Target(
+    name="snyk_issues",
+    raw_table="raw_snyk.issues",
+    fact_table="mart_fact_snyk_issues",
+    fact_date_expr="created_at",
+    upsert_sql="""
+        INSERT INTO mart_fact_snyk_issues
+            (issue_id, created_at, updated_at, resolved_at, resolution_type,
+             issue_type, severity, status, ignored, title, problem_ids,
+             risk_score, exploit_maturity, fixable, reachability,
+             project_id, project_name, project_origin, target_reference, target_file)
+        SELECT
+            source_id,
+            (payload->'attributes'->>'created_at')::timestamptz,
+            (payload->'attributes'->>'updated_at')::timestamptz,
+            (payload->'attributes'->'resolution'->>'resolved_at')::timestamptz,
+            payload->'attributes'->'resolution'->>'type',
+            payload->'attributes'->>'type',
+            payload->'attributes'->>'effective_severity_level',
+            payload->'attributes'->>'status',
+            COALESCE((payload->'attributes'->>'ignored')::boolean, false),
+            payload->'attributes'->>'title',
+            (SELECT string_agg(p->>'id', ',' ORDER BY p->>'id')
+               FROM jsonb_array_elements(
+                    COALESCE(payload->'attributes'->'problems', '[]'::jsonb)) AS p),
+            (payload->'attributes'->'risk'->'score'->>'value')::int,
+            payload->'attributes'->'exploit_details'->'maturity_levels'->0->>'level',
+            jsonb_path_exists(payload,
+                '$.attributes.coordinates[*] ? (@.is_fixable_snyk == true
+                                              || @.is_upgradeable == true
+                                              || @.is_patchable == true)'),
+            (SELECT c->>'reachability'
+               FROM jsonb_array_elements(
+                    COALESCE(payload->'attributes'->'coordinates', '[]'::jsonb)) AS c
+              WHERE c->>'reachability' IS NOT NULL
+              ORDER BY array_position(
+                    ARRAY['function', 'package', 'no-info', 'not-applicable'],
+                    c->>'reachability') NULLS LAST
+              LIMIT 1),
+            payload->'relationships'->'scan_item'->'data'->>'id',
+            payload->'_project'->>'name',
+            payload->'_project'->>'origin',
+            payload->'_project'->>'target_reference',
+            payload->'_project'->>'target_file'
+        FROM raw_snyk.issues
+        WHERE (%(since)s::timestamptz IS NULL OR _ingested_at > %(since)s::timestamptz)
+          AND _ingested_at <= %(until)s::timestamptz
+        ON CONFLICT (issue_id, created_at) DO UPDATE SET
+            updated_at       = EXCLUDED.updated_at,
+            resolved_at      = EXCLUDED.resolved_at,
+            resolution_type  = EXCLUDED.resolution_type,
+            issue_type       = EXCLUDED.issue_type,
+            severity         = EXCLUDED.severity,
+            status           = EXCLUDED.status,
+            ignored          = EXCLUDED.ignored,
+            title            = EXCLUDED.title,
+            problem_ids      = EXCLUDED.problem_ids,
+            risk_score       = EXCLUDED.risk_score,
+            exploit_maturity = EXCLUDED.exploit_maturity,
+            fixable          = EXCLUDED.fixable,
+            reachability     = EXCLUDED.reachability,
+            project_id       = EXCLUDED.project_id,
+            project_name     = EXCLUDED.project_name,
+            project_origin   = EXCLUDED.project_origin,
+            target_reference = EXCLUDED.target_reference,
+            target_file      = EXCLUDED.target_file
+    """,
+    fact_ddl="""
+        CREATE TABLE IF NOT EXISTS mart_fact_snyk_issues (
+            issue_id         text        NOT NULL,
+            created_at       timestamptz NOT NULL,
+            updated_at       timestamptz,
+            resolved_at      timestamptz,
+            resolution_type  text,
+            issue_type       text,
+            severity         text,
+            status           text,
+            ignored          boolean     NOT NULL DEFAULT false,
+            title            text,
+            problem_ids      text,
+            risk_score       integer,
+            exploit_maturity text,
+            fixable          boolean,
+            reachability     text,
+            project_id       text,
+            project_name     text,
+            project_origin   text,
+            target_reference text,
+            target_file      text,
+            PRIMARY KEY (issue_id, created_at)
+        ) PARTITION BY RANGE (created_at);
+        CREATE INDEX IF NOT EXISTS mart_fact_snyk_issues_created_at_idx
+            ON mart_fact_snyk_issues (created_at);
+        -- The open backlog is what most cards ask about.
+        CREATE INDEX IF NOT EXISTS mart_fact_snyk_issues_open_idx
+            ON mart_fact_snyk_issues (severity, project_name)
+            WHERE status = 'open' AND NOT ignored;
+    """,
+)
+
 TARGETS = {
     t.name: t
     for t in (
@@ -977,5 +1092,6 @@ TARGETS = {
         XDR_ENDPOINTS,
         INCIDENT_LIFECYCLE,
         KSAT_ENROLLMENTS,
+        SNYK_ISSUES,
     )
 }
