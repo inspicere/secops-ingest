@@ -84,7 +84,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from ..common import context
-from ..common.http import RetryBudgetExhausted, with_retries
+from ..common.http import RetryBudgetExhausted, decode_json, with_retries
 from ..common.payload import to_json
 from ..common.watermark import comparable
 from ..secrets import get_provider
@@ -442,7 +442,7 @@ class DefectDojoSource:
             timeout=float(self.timeout_sec),
         )
         resp.raise_for_status()
-        return dict(resp.json())
+        return dict(decode_json(resp))
 
     def _tls_verify(self) -> Any:
         bundle = os.environ.get("SECOPS_DEFECTDOJO_CA_BUNDLE")

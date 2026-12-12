@@ -27,6 +27,7 @@ from ..common.http import (
     AUTH_STATUS,
     RETRYABLE_STATUS,
     RetryBudgetExhausted,
+    decode_json,
     report_auth_failure,
     with_retries,
 )
@@ -385,10 +386,10 @@ class KsatClient:
         if response.status_code >= 400:
             raise KsatError(f"KSAT API returned HTTP {response.status_code}")
 
-        try:
-            decoded = response.json()
-        except ValueError:
-            raise KsatError("KSAT API returned invalid JSON") from None
+        # A body that does not parse is retried (a truncated 200 is a dropped
+        # connection in disguise); call_graphql still ends it as a KsatError
+        # if every attempt is bad.
+        decoded = decode_json(response)
 
         if not isinstance(decoded, dict):
             raise KsatError("KSAT API returned a non-object JSON payload")

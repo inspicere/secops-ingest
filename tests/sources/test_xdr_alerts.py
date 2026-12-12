@@ -152,3 +152,109 @@ def test_authenticate_resolves_the_secret_and_returns_standard_headers(
     # Ensure no nonce or timestamp headers
     assert "x-xdr-nonce" not in headers
     assert "x-xdr-timestamp" not in headers
+
+
+# -- a 200 whose body was cut off mid-stream ----------------------------------
+#
+# The Cortex API has returned a 200 with a body truncated mid-string
+# (`Unterminated string starting at ... char 96997`). That is a dropped
+# connection with a status line, and the next request succeeds. These drive the
+# real `_post` against a fake `httpx.post`, so the decode under with_retries is
+# what is tested, not a stand-in for it.
+
+#: Stands in for alert contents that must never reach a message or a log.
+BODY_MARKER = "do-not-log-this-alert-description"
+
+
+def _page(rows: list[dict[str, Any]]) -> bytes:
+    import json
+
+    return json.dumps({"reply": {"total_count": len(rows), "result_count": len(rows),
+                                 "alerts": rows}}).encode()
+
+
+class _Wire:
+    """Answers httpx.post with a queue of bodies, each as a real 200 Response."""
+
+    def __init__(self, bodies: list[bytes]) -> None:
+        self.bodies = bodies
+        self.calls = 0
+
+    def __call__(self, url: str, **kw: Any) -> Any:
+        import httpx
+
+        self.calls += 1
+        body = self.bodies.pop(0) if len(self.bodies) > 1 else self.bodies[0]
+        return httpx.Response(200, content=body,
+                              headers={"content-type": "application/json"},
+                              request=httpx.Request("POST", url))
+
+
+@pytest.fixture
+def wire_source(monkeypatch: pytest.MonkeyPatch,
+                source: XdrAlertsSource) -> tuple[XdrAlertsSource, list[float]]:
+    """The source, with with_retries's sleep injected so backoff costs nothing."""
+    from functools import partial
+
+    from secops_ingest.common import http
+
+    slept: list[float] = []
+    monkeypatch.setattr(alerts_mod, "with_retries",
+                        partial(http.with_retries, sleep=slept.append))
+    source.authenticate()
+    return source, slept
+
+
+def _alert_with_text(aid: str, detected: int) -> dict[str, Any]:
+    return {**alert(aid, detected), "description": BODY_MARKER}
+
+
+def test_a_truncated_200_is_retried_and_the_run_gets_the_records(
+    monkeypatch: pytest.MonkeyPatch,
+    wire_source: tuple[XdrAlertsSource, list[float]],
+) -> None:
+    import httpx
+
+    source, slept = wire_source
+    good = _page([_alert_with_text("1", NOW_MS)])
+    wire = _Wire([good[: len(good) // 2], good])
+    monkeypatch.setattr(httpx, "post", wire)
+
+    assert [r["alert_id"] for r in source.fetch({}, None)] == ["1"]
+    assert wire.calls == 2
+    assert len(slept) >= 1
+
+
+def test_a_body_truncated_every_time_exhausts_the_budget_without_quoting_it(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+    wire_source: tuple[XdrAlertsSource, list[float]],
+) -> None:
+    import traceback
+
+    import httpx
+
+    from secops_ingest.common.http import RetryableResponse, RetryBudgetExhausted
+
+    source, _slept = wire_source
+    good = _page([_alert_with_text("1", NOW_MS)])
+    cut = good[: good.index(BODY_MARKER.encode()) + 10]
+    wire = _Wire([cut])
+    monkeypatch.setattr(httpx, "post", wire)
+
+    with caplog.at_level("DEBUG"), pytest.raises(RetryBudgetExhausted) as info:
+        list(source.fetch({}, None))
+
+    assert wire.calls == 5  # with_retries' default budget, as xdr_alerts uses it
+    cause = info.value.__cause__
+    assert isinstance(cause, RetryableResponse)
+    assert f"{len(cut)} bytes" in str(cause)
+    assert "Unterminated string" in str(cause)
+    # Nothing that renders the failure -- message, repr, traceback, the retry
+    # log lines or the obs events -- carries any part of the body.
+    rendered = "".join(traceback.format_exception(info.value)) + repr(cause)
+    emitted = caplog.text + capsys.readouterr().out
+    for text in (rendered, emitted):
+        assert BODY_MARKER[:10] not in text
+        assert "alert_id" not in text

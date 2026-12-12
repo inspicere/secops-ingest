@@ -63,7 +63,7 @@ from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import Any
 
-from ..common.http import with_retries
+from ..common.http import decode_json, with_retries
 from ..common.payload import to_json
 from ._cortex import CortexCreds, env_int, headers, int_or_none, resolve, window_shrank
 
@@ -202,7 +202,7 @@ class XsoarSource:
         resp = httpx.post(f"{self._creds.base}{SEARCH}", json=body,
                           headers=headers(self._creds), timeout=90.0)
         resp.raise_for_status()
-        return dict(resp.json())
+        return dict(decode_json(resp))
 
     # -- landing ------------------------------------------------------------
 

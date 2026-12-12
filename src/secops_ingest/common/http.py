@@ -5,12 +5,14 @@ Requires the `http` extra:  pip install secops-ingest[http]
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import random
+import re
 import time
 from collections.abc import Callable
-from typing import TypeVar
+from typing import Any, TypeVar
 
 try:
     import httpx
@@ -48,7 +50,64 @@ class RetryableResponse(RuntimeError):
     partial answer is retried like a 503 and, if it persists, fails the run
     rather than being landed and advanced past. The message must not carry
     URLs or vendor text: `_brief` logs it.
+
+    `decode_json` raises it for a 2xx whose body does not parse, which is what
+    a body cut off mid-stream looks like.
     """
+
+
+#: A media type as `decode_json` will repeat it. Anything else is reported as
+#: "unrecognised" rather than echoed, since the header is vendor-supplied.
+_MEDIA_TYPE = re.compile(r"[a-z0-9][a-z0-9.+-]{0,63}/[a-z0-9][a-z0-9.+-]{0,63}")
+
+
+def decode_json(resp: Any) -> Any:
+    """Decode a 2xx response body, treating an unparseable one as transient.
+
+    Call it after the status check, inside the function handed to
+    `with_retries`. A 200 whose body was cut off mid-stream (seen from the
+    Cortex XDR API as `Unterminated string ... char 96997`) is a dropped
+    connection that happened to arrive with a status line, and the next request
+    normally succeeds. Raised as a bare JSONDecodeError it failed the run on
+    the first attempt; raised as RetryableResponse it is retried with the same
+    backoff, stop awareness and events as a TransportError, and still fails the
+    run if every attempt is bad.
+
+    A 200 that is not JSON at all -- an HTML maintenance, proxy or captive-portal
+    page -- is retried the same way. Telling the two apart reliably would mean
+    trusting the Content-Type a broken proxy sent, and retrying is bounded by
+    the attempt budget, so the cost is a few backoffs before the same failure.
+    The media type is included in the reason so an operator can tell which it
+    was.
+
+    THE BODY IS NEVER QUOTED. It can carry alert contents and tenant
+    identifiers, and JSONDecodeError keeps the whole document on `.doc`, so the
+    original is dropped (`from None`) and only its length, the decoder's own
+    message and the position are kept.
+    """
+    try:
+        return resp.json()
+    except ValueError as exc:  # JSONDecodeError and UnicodeDecodeError both
+        raise RetryableResponse(_undecodable(resp, exc)) from None
+
+
+def _undecodable(resp: Any, exc: ValueError) -> str:
+    try:
+        size: object = len(resp.content)
+    except Exception:  # noqa: BLE001 - only a diagnostic
+        size = "?"
+    try:
+        raw = str(resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+    except Exception:  # noqa: BLE001 - only a diagnostic
+        raw = ""
+    media = raw if _MEDIA_TYPE.fullmatch(raw) else ("none" if not raw else "unrecognised")
+    if isinstance(exc, json.JSONDecodeError):
+        # .msg is the decoder's fixed wording ("Unterminated string starting
+        # at"), never the document.
+        where = f"{exc.msg} (char {exc.pos})"
+    else:
+        where = type(exc).__name__
+    return f"undecodable JSON body ({size} bytes, {media}): {where}"
 
 
 def with_retries(
