@@ -43,7 +43,7 @@ from functools import partial
 from typing import Any
 from urllib.parse import urlsplit
 
-from ..common.http import RetryableResponse, with_retries
+from ..common.http import RetryableResponse, decode_json, with_retries
 from ..common.payload import to_json
 from ..secrets import get_provider
 
@@ -247,7 +247,7 @@ class WazuhSource:
             timeout=60.0,
         )
         resp.raise_for_status()
-        payload = dict(resp.json())
+        payload = dict(decode_json(resp))
         # A 200 is not a complete answer. OpenSearch serves what the healthy
         # shards hold when others fail or the search times out, and says so
         # only in the body. Landing that page and moving search_after past it

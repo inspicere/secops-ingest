@@ -71,7 +71,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from ..common import context
-from ..common.http import with_retries
+from ..common.http import decode_json, with_retries
 from ..common.payload import to_json
 from ..common.watermark import comparable
 from ..redaction import register_secret
@@ -178,7 +178,7 @@ class SnykSource:
             timeout=float(self.timeout_sec),
         )
         resp.raise_for_status()
-        return dict(resp.json())
+        return dict(decode_json(resp))
 
     # -- reading ------------------------------------------------------------
 
@@ -196,7 +196,7 @@ class SnykSource:
             if resp.status_code == 401 and attempt == 0:
                 continue
             resp.raise_for_status()
-            return dict(resp.json())
+            return dict(decode_json(resp))
         raise AssertionError("unreachable")  # pragma: no cover
 
     def _pages(self, creds: Any, path: str, params: dict[str, Any]) -> Iterator[dict[str, Any]]:

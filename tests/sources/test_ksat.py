@@ -639,8 +639,19 @@ def test_authenticate_accepts_explicit_creds_and_fetch_auto_authenticates(
 def test_malformed_json_and_missing_data_raise_clean_ksat_error(
     provider: StubProvider,
 ) -> None:
+    # A body that does not parse is retried now (a truncated 200 is transient),
+    # so it gets a source of its own that answers it every time; it must still
+    # end as a KsatError that quotes nothing from the body.
+    def not_json(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=f"not-json {FAKE_JWT}")
+
+    retried = KsatSource(transport=httpx.MockTransport(not_json),
+                         sleep=lambda _: None, attempts=2)
+    with pytest.raises(KsatError) as exc_info:
+        list(retried.fetch(retried.authenticate(), None))
+    assert FAKE_JWT not in str(exc_info.value)
+
     responses: list[httpx.Response] = [
-        httpx.Response(200, text=f"not-json {FAKE_JWT}"),
         httpx.Response(200, json=[1, 2, 3]),
         httpx.Response(200, json={"data": None}),
         httpx.Response(200, json={"data": {"trainingCampaigns": "bad"}}),
@@ -651,7 +662,7 @@ def test_malformed_json_and_missing_data_raise_clean_ksat_error(
 
     source = KsatSource(transport=httpx.MockTransport(handler))
     creds = source.authenticate()
-    for _ in range(4):
+    for _ in range(3):
         with pytest.raises(KsatError) as exc_info:
             list(source.fetch(creds, None))
         assert FAKE_JWT not in str(exc_info.value)

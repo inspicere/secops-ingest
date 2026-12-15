@@ -37,7 +37,7 @@ from datetime import UTC, datetime
 from functools import partial
 from typing import Any
 
-from ..common.http import with_retries
+from ..common.http import decode_json, with_retries
 from ..common.payload import to_json
 from ._cortex import CortexCreds, env_int, headers, resolve
 
@@ -130,7 +130,7 @@ class XdrEndpointsSource:
         resp = httpx.post(f"{self._creds.base}{ENDPOINTS}", json=body,
                           headers=headers(self._creds), timeout=90.0)
         resp.raise_for_status()
-        return dict(resp.json())
+        return dict(decode_json(resp))
 
     # -- landing ------------------------------------------------------------
 
