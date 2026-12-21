@@ -1080,6 +1080,103 @@ SNYK_ISSUES = Target(
     """,
 )
 
+#: Avanan (Check Point Harmony Email & Collaboration) events: one row per
+#: event, refreshed on conflict, since an event's state moves after it is
+#: created (new -> remediated, dismissed or exception).
+#:
+#: created_at is the partition key: it never changes. Raw holds no message
+#: content (the connector lands an allow-list of fields), so neither does this.
+#:
+#: Derived here, because each is a judgement:
+#:   severity_label  the API sends 1-5; the labels are the vendor's
+#:   is_threat       anything but graymail and spam, which are 99% of volume
+#:                   and would bury the signal in any headline
+#:   first_action_at the earliest action Avanan took; inline protection acts
+#:                   at delivery, so time to first action is minutes or less
+#:   remediated_at   first_action_at, once the event is remediated
+#:   closed          remediated, dismissed or exception: nothing left to review
+AVANAN_EVENTS = Target(
+    name="avanan_events",
+    raw_table="raw_avanan.events",
+    fact_table="mart_fact_avanan_events",
+    fact_date_expr="created_at",
+    upsert_sql="""
+        INSERT INTO mart_fact_avanan_events
+            (event_id, created_at, entity_id, saas, event_type, state, confidence,
+             severity, severity_label, is_threat, actions, first_action_at,
+             remediated_at, closed)
+        SELECT
+            source_id,
+            (payload->>'eventCreated')::timestamptz,
+            payload->>'entityId',
+            payload->>'saas',
+            payload->>'type',
+            payload->>'state',
+            payload->>'confidenceIndicator',
+            sev.n,
+            CASE sev.n WHEN 1 THEN 'very low' WHEN 2 THEN 'low' WHEN 3 THEN 'medium'
+                       WHEN 4 THEN 'high' WHEN 5 THEN 'critical' END,
+            COALESCE(payload->>'type', '') NOT IN ('graymail', 'spam'),
+            jsonb_array_length(COALESCE(payload->'actions', '[]'::jsonb)),
+            act.first_at,
+            CASE WHEN payload->>'state' = 'remediated' THEN act.first_at END,
+            COALESCE(payload->>'state', '') IN ('remediated', 'dismissed', 'exception')
+        FROM raw_avanan.events
+        -- The severity arrives as "3" or 3; anything else is NULL, not an error.
+        CROSS JOIN LATERAL (
+            SELECT CASE WHEN payload->>'severity' ~ '^[0-9]+$'
+                        THEN (payload->>'severity')::int END AS n
+        ) AS sev
+        CROSS JOIN LATERAL (
+            SELECT min((a->>'createTime')::timestamptz) AS first_at
+              FROM jsonb_array_elements(COALESCE(payload->'actions', '[]'::jsonb)) AS a
+        ) AS act
+        WHERE (%(since)s::timestamptz IS NULL OR _ingested_at > %(since)s::timestamptz)
+          AND _ingested_at <= %(until)s::timestamptz
+        ON CONFLICT (event_id, created_at) DO UPDATE SET
+            entity_id       = EXCLUDED.entity_id,
+            saas            = EXCLUDED.saas,
+            event_type      = EXCLUDED.event_type,
+            state           = EXCLUDED.state,
+            confidence      = EXCLUDED.confidence,
+            severity        = EXCLUDED.severity,
+            severity_label  = EXCLUDED.severity_label,
+            is_threat       = EXCLUDED.is_threat,
+            actions         = EXCLUDED.actions,
+            first_action_at = EXCLUDED.first_action_at,
+            remediated_at   = EXCLUDED.remediated_at,
+            closed          = EXCLUDED.closed
+    """,
+    fact_ddl="""
+        CREATE TABLE IF NOT EXISTS mart_fact_avanan_events (
+            event_id        text        NOT NULL,
+            created_at      timestamptz NOT NULL,
+            entity_id       text,
+            saas            text,
+            event_type      text,
+            state           text,
+            confidence      text,
+            severity        integer,
+            severity_label  text,
+            is_threat       boolean     NOT NULL,
+            actions         integer     NOT NULL DEFAULT 0,
+            first_action_at timestamptz,
+            remediated_at   timestamptz,
+            closed          boolean     NOT NULL,
+            PRIMARY KEY (event_id, created_at)
+        ) PARTITION BY RANGE (created_at);
+        CREATE INDEX IF NOT EXISTS mart_fact_avanan_events_created_at_idx
+            ON mart_fact_avanan_events (created_at);
+        -- Threats per week by type is the headline; graymail and spam are
+        -- most rows and are left out of it.
+        CREATE INDEX IF NOT EXISTS mart_fact_avanan_events_threat_idx
+            ON mart_fact_avanan_events (created_at, event_type) WHERE is_threat;
+        -- The unreviewed-threats card.
+        CREATE INDEX IF NOT EXISTS mart_fact_avanan_events_open_idx
+            ON mart_fact_avanan_events (created_at) WHERE is_threat AND NOT closed;
+    """,
+)
+
 TARGETS = {
     t.name: t
     for t in (
@@ -1093,5 +1190,6 @@ TARGETS = {
         INCIDENT_LIFECYCLE,
         KSAT_ENROLLMENTS,
         SNYK_ISSUES,
+        AVANAN_EVENTS,
     )
 }

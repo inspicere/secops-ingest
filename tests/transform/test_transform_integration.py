@@ -49,6 +49,7 @@ pytestmark = pytest.mark.skipif(
 from secops_ingest.schema import control_sql, ddl_for_targets  # noqa: E402
 from secops_ingest.transform import runner  # noqa: E402
 from secops_ingest.transform.targets import (  # noqa: E402
+    AVANAN_EVENTS,
     INCIDENT_LIFECYCLE,
     KSAT_ENROLLMENTS,
     SNYK_ISSUES,
@@ -59,7 +60,7 @@ from secops_ingest.transform.targets import (  # noqa: E402
 
 TARGETS = [
     XSOAR_INCIDENTS, XDR_INCIDENTS, INCIDENT_LIFECYCLE, KSAT_ENROLLMENTS, XDR_ENDPOINTS,
-    SNYK_ISSUES,
+    SNYK_ISSUES, AVANAN_EVENTS,
 ]
 
 # The full measured severity domain from a live XSOAR instance over 5,766
@@ -139,6 +140,7 @@ def warehouse(scratch_dsn: str, monkeypatch: pytest.MonkeyPatch) -> Iterator[Any
                 "DROP SCHEMA IF EXISTS raw_xdr CASCADE;"
                 "DROP SCHEMA IF EXISTS raw_ksat CASCADE;"
                 "DROP SCHEMA IF EXISTS raw_snyk CASCADE;"
+                "DROP SCHEMA IF EXISTS raw_avanan CASCADE;"
             )
             for t in TARGETS:
                 cur.execute(f"DROP TABLE IF EXISTS {t.fact_table} CASCADE")
@@ -900,3 +902,92 @@ def test_a_snyk_issue_without_locations_or_project(warehouse: Any) -> None:
     assert row[1] is True, "ignored"
     assert row[4] is False and row[5] is None
     assert row[9] is None
+
+
+def _land_avanan(
+    conn: Any,
+    event_id: str,
+    *,
+    created: datetime,
+    kind: str = "phishing",
+    state: str = "remediated",
+    severity: Any = "3",
+    actions: list[dict[str, Any]] | None = None,
+) -> None:
+    """The landed shape: the connector's allow-list, measured 2026-12-17."""
+    payload = {
+        "eventId": event_id,
+        "customerId": "tenant",
+        "saas": "office365_emails",
+        "entityId": f"entity-{event_id}",
+        "state": state,
+        "type": kind,
+        "severity": severity,
+        "confidenceIndicator": "malicious",
+        "eventCreated": created.isoformat(),
+        "actions": actions if actions is not None else [
+            {"actionType": "quarantine",
+             "createTime": (created + timedelta(seconds=20)).isoformat(),
+             "relatedEntityId": f"entity-{event_id}"},
+            {"actionType": "notify",
+             "createTime": (created + timedelta(minutes=5)).isoformat(),
+             "relatedEntityId": f"entity-{event_id}"},
+        ],
+    }
+    with conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO raw_avanan.events"
+            " (source_id, payload, _event_time, _ingested_at, _source_run_id)"
+            " VALUES (%s, %s, %s, %s, 1)"
+            " ON CONFLICT (source_id, _event_time) DO UPDATE SET"
+            "   payload = EXCLUDED.payload, _ingested_at = EXCLUDED._ingested_at",
+            (event_id, json.dumps(payload), created, datetime.now(UTC)),
+        )
+
+
+AVANAN_COLUMNS = ("event_type, state, severity, severity_label, is_threat, actions,"
+                  " first_action_at, remediated_at, closed, created_at")
+
+
+def test_avanan_derived_columns(warehouse: Any) -> None:
+    conn = warehouse
+    created = datetime.now(UTC) - timedelta(days=3)
+    _land_avanan(conn, "e-1", created=created)
+    runner.execute(AVANAN_EVENTS)
+    (kind, state, sev, label, threat, actions, first, remediated, closed,
+     created_at) = _rows(conn, f"SELECT {AVANAN_COLUMNS} FROM mart_fact_avanan_events")[0]
+    assert (kind, state, sev, label, threat, actions, closed) == (
+        "phishing", "remediated", 3, "medium", True, 2, True)
+    assert first == remediated == created + timedelta(seconds=20), "the EARLIEST action"
+    assert created_at == created
+
+
+def test_an_avanan_anomaly_reviewed_later_is_refreshed_in_place(warehouse: Any) -> None:
+    conn = warehouse
+    created = datetime.now(UTC) - timedelta(days=9)
+    _land_avanan(conn, "e-2", created=created, kind="anomaly", state="new", actions=[])
+    runner.execute(AVANAN_EVENTS)
+    row = _rows(conn, f"SELECT {AVANAN_COLUMNS} FROM mart_fact_avanan_events")[0]
+    assert (row[1], row[5], row[6], row[8]) == ("new", 0, None, False), "open, no action"
+    _land_avanan(conn, "e-2", created=created, kind="anomaly", state="dismissed", actions=[
+        {"actionType": "dismiss", "createTime": (created + timedelta(days=4)).isoformat()}])
+    runner.execute(AVANAN_EVENTS)
+    rows = _rows(conn, f"SELECT {AVANAN_COLUMNS} FROM mart_fact_avanan_events")
+    assert len(rows) == 1, rows
+    kind, state, _, _, threat, actions, first, remediated, closed, _ = rows[0]
+    assert (state, threat, actions, closed, remediated) == ("dismissed", True, 1, True, None)
+    assert first == created + timedelta(days=4)
+
+
+def test_avanan_graymail_is_not_a_threat_and_odd_severities_are_null(warehouse: Any) -> None:
+    conn = warehouse
+    _land_avanan(conn, "e-3", created=datetime.now(UTC) - timedelta(days=1),
+                 kind="graymail", severity=2)
+    _land_avanan(conn, "e-4", created=datetime.now(UTC) - timedelta(days=1),
+                 kind="spam", severity="unknown", actions=[])
+    runner.execute(AVANAN_EVENTS)
+    rows = dict(
+        (r[0], r[1:]) for r in _rows(
+            conn, "SELECT event_id, is_threat, severity, severity_label"
+                  " FROM mart_fact_avanan_events"))
+    assert rows == {"e-3": (False, 2, "low"), "e-4": (False, None, None)}
